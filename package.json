@@ -1,0 +1,15 @@
+{
+  "name": "edge-agent-cli",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Agent-friendly Microsoft Edge control with Playwright",
+  "bin": {
+    "edge-agent": "edge-agent.cjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@playwright/cli": "0.1.25"
+  }
+}
