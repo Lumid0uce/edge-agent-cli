@@ -1,0 +1,13 @@
+# edge-agent-cli — DSH bundle patch layer
+#
+# Install into any DSH profile (desktop / web / headless):
+#   dsh plugin --profile desktop add github:Lumid0uce/edge-agent-cli
+#   dsh plugin --profile desktop add link:<local-repo-path>
+#
+# Note: `name` must be the bare package name (`edge-agent-cli`) so DSH resolves
+# the package manifest (`dsh.bundle.patch` and exports) cleanly across profiles.
+
+- insert:
+    - id: edge-agent
+      name: edge-agent-cli
+      config: {}

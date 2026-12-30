@@ -1,15 +1,85 @@
 {
   "name": "edge-agent-cli",
-  "version": "0.1.0",
-  "private": true,
-  "description": "Agent-friendly Microsoft Edge control with Playwright",
+  "version": "0.2.0",
+  "description": "Headless-first Microsoft Edge control for agents — Tabbit-style code-first Playwright CLI & native DeepSeek Harness (DSH) plugin",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "edge",
+    "msedge",
+    "playwright",
+    "browser",
+    "agent",
+    "cli"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lumid0uce/edge-agent-cli.git"
+  },
+  "homepage": "https://github.com/Lumid0uce/edge-agent-cli#readme",
+  "bugs": {
+    "url": "https://github.com/Lumid0uce/edge-agent-cli/issues"
+  },
+  "main": "./dsh/index.mjs",
   "bin": {
-    "edge-agent": "edge-agent.cjs"
+    "edge-agent": "./edge-agent.cjs"
+  },
+  "exports": {
+    ".": "./dsh/index.mjs",
+    "./cli": "./edge-agent.cjs",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "edge-agent.cjs",
+    "lib",
+    "dsh",
+    ".agents/skills/edge-agent/SKILL.md",
+    ".playwright/cli.config.json",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "verify": "node .playwright/verify-edge.cjs",
+    "doctor": "node edge-agent.cjs doctor --no-json",
+    "install:skill": "node lib/install-skill.cjs"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20",
+    "dsh": ">=0.2.0-rc.1"
   },
   "dependencies": {
     "@playwright/cli": "0.1.25"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-attachment": "*",
+    "@deepseek-ai/dsh-settings": "*",
+    "@deepseek-ai/dsh-skill": "*",
+    "@deepseek-ai/dsh-system-prompt": "*",
+    "@deepseek-ai/dsh-tools": "*",
+    "@deepseek-ai/dsh-user-approval": "*",
+    "@deepseek-ai/dsh-web": "*",
+    "@deepseek-ai/schemastery": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": { "optional": true },
+    "@deepseek-ai/dsh-attachment": { "optional": true },
+    "@deepseek-ai/dsh-settings": { "optional": true },
+    "@deepseek-ai/dsh-skill": { "optional": true },
+    "@deepseek-ai/dsh-system-prompt": { "optional": true },
+    "@deepseek-ai/dsh-tools": { "optional": true },
+    "@deepseek-ai/dsh-user-approval": { "optional": true },
+    "@deepseek-ai/dsh-web": { "optional": true },
+    "@deepseek-ai/schemastery": { "optional": true }
   }
 }
