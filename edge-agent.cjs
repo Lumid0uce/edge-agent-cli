@@ -7,6 +7,8 @@ const path = require('node:path');
 const { version } = require('./package.json');
 const { resolveWorkspaceDir, ensureWorkspaceDir } = require('./lib/workspace.cjs');
 const {
+  findCommandToken,
+  extractEdgeBooleanFlags,
   resolveArgsFilePaths,
   applyEdgeDefaults,
   shouldPreserveCwd,
@@ -105,20 +107,6 @@ function parseJsonLoose(text) {
   } catch {
     return text;
   }
-}
-
-function findCommandToken(argv) {
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i];
-    if (token === '--') return argv[i + 1];
-    if (token === '-s' || token === '--session' || token === '--task') {
-      i += 1;
-      continue;
-    }
-    if (token.startsWith('-')) continue;
-    return token;
-  }
-  return undefined;
 }
 
 function extractFlagValue(argv, names) {
@@ -288,17 +276,32 @@ async function handleNodejs(args, pw, workspaceDir, json) {
   let state;
   try {
     state = await ensureDaemonSession(args, pw, sessionName);
-    const runResult = await state.session.run(
-      state.clientInfo,
-      { _: ['run-code'], filename: tempCodeFile },
-      { raw: false, json: true },
-    );
+    let runResult;
+    let runError = null;
+    try {
+      runResult = await state.session.run(
+        state.clientInfo,
+        { _: ['run-code'], filename: tempCodeFile },
+        { raw: false, json: true },
+      );
+    } catch (err) {
+      runError = err;
+    }
 
     let finishInfo = null;
     if (args.finish === true) {
       finishInfo = await finishDaemonSession(pw, sessionName, {
-        deleteData: Boolean(args['delete-data']),
+        deleteData: args['delete-data'] === true,
       }).catch((err) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+    }
+
+    if (runError) {
+      emitError(json, runError instanceof Error ? runError.message : String(runError), {
+        task: sessionName,
+        reused: state.reused,
+        ...(finishInfo ? { finished: finishInfo.ok === true, finishStatus: finishInfo.status } : {}),
+      });
+      return;
     }
 
     const parsedRaw = parseJsonLoose(runResult.text);
@@ -411,10 +414,20 @@ async function handleFinish(args, pw, workspaceDir, json) {
     emitError(json, 'Playwright CLI daemon modules are unavailable for `finish` command.');
     return;
   }
+  const allowedFlags = new Set(['task', 'session', 'delete-data', 'json', 'raw']);
+  const unknownFlags = Object.keys(args).filter((k) => k !== '_' && !allowedFlags.has(k));
+  if (unknownFlags.length > 0) {
+    emitError(json, `Unknown option${unknownFlags.length > 1 ? 's' : ''}: ${unknownFlags.map((f) => `--${f}`).join(', ')}`);
+    return;
+  }
+  if (args._.length > 1) {
+    emitError(json, `error: too many arguments: expected 0, received ${args._.length - 1}`);
+    return;
+  }
   process.chdir(workspaceDir);
   const sessionName = pw.registryMod.resolveSessionName(args.session);
   const res = await finishDaemonSession(pw, sessionName, {
-    deleteData: Boolean(args['delete-data']),
+    deleteData: args['delete-data'] === true,
   });
   emitOutput(
     json,
@@ -455,14 +468,9 @@ async function main() {
     }
 
     const { parseArgs, program } = pw.programMod;
-    const args = parseArgs(argv);
-    // Normalize Edge-specific boolean flags that aren't in Playwright's help.json boolean list.
-    for (const boolKey of ['finish', 'delete-data']) {
-      if (typeof args[boolKey] === 'string' && !argv.some((t) => t.startsWith(`--${boolKey}=`))) {
-        args._.push(args[boolKey]);
-        args[boolKey] = true;
-      }
-    }
+    const extracted = extractEdgeBooleanFlags(argv);
+    const args = parseArgs(extracted.argv);
+    Object.assign(args, extracted.flags);
     applyEdgeDefaults(args, process.env);
     json = Boolean(args.json);
 

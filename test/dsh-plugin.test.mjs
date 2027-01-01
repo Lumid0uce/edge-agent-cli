@@ -137,12 +137,21 @@ function createMockCordisHost(options = {}) {
     },
     skills: {
       registerProvider(factory) {
-        skillProviders.push(factory());
+        const provider = factory();
+        skillProviders.push(provider);
+        return () => {
+          const idx = skillProviders.indexOf(provider);
+          if (idx >= 0) skillProviders.splice(idx, 1);
+        };
       },
     },
     systemPrompt: {
       section(sec) {
         promptSections.push(sec);
+        return () => {
+          const idx = promptSections.indexOf(sec);
+          if (idx >= 0) promptSections.splice(idx, 1);
+        };
       },
     },
     web: {
@@ -245,6 +254,9 @@ test('DSH plugin apply() registers tools, skill provider, web_fetch provider, sy
 
   for (const cleanup of host.effectCleanups) cleanup();
   assert.equal(host.registeredTools.size, 0);
+  assert.equal(host.skillProviders.length, 0);
+  assert.equal(host.promptSections.length, 0);
+  assert.equal(host.fetchProviders.length, 0);
 });
 
 test('permission gates guard attachExistingAccess and pageAccess with session grant memory', async () => {
@@ -473,6 +485,256 @@ test('EdgeFetchProvider enforces private target blocking and redirect containmen
     // Redirect from public URL to localhost blocked (SSRF redirect containment).
     mockFinalUrl = 'http://127.0.0.1:9000/admin';
     await assert.rejects(() => provider.fetch({ url: 'https://short.example/go' }), /redirected to a private target/i);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
+test('buildCliArgv places dash-prefixed positionals after a -- terminator', () => {
+  assert.deepEqual(
+    buildCliArgv({ action: 'fill', session: 'w', args: ['e3', '-secret'], options: { submit: true } }),
+    ['-s=w', '--json', 'fill', '--submit', '--', 'e3', '-secret'],
+  );
+});
+
+test('invokeCli releases its concurrency slot when setup throws and never exceeds the limit', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'edge-agent-slot-'));
+  try {
+    let active = 0;
+    let peak = 0;
+    const runner = async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      active -= 1;
+      return { stdout: '{}', stderr: '', exitCode: 0, error: null, timedOut: false, cancelled: false };
+    };
+    let broken = true;
+    const service = new EdgeAgentService(() => {
+      if (broken) throw new Error('settings unavailable');
+      return { ...DEFAULT_CONFIG, workspaceDir: tmp };
+    }, undefined, { spawnRunner: runner });
+
+    for (let i = 0; i < 6; i += 1) {
+      await assert.rejects(service.invokeCli({ action: 'tab-list', session: `s${i}` }), /settings unavailable/);
+    }
+    assert.equal(service.inFlight, 0);
+
+    broken = false;
+    const results = await Promise.all(
+      Array.from({ length: 12 }, (_, i) => service.invokeCli({ action: 'tab-list', session: `p${i}` })),
+    );
+    assert.ok(results.every((r) => r.ok));
+    assert.ok(peak <= 4, `peak concurrency ${peak} exceeded limit`);
+    assert.equal(service.inFlight, 0);
+    assert.equal(service.taskQueues.size, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('rememberSession preserves ephemeral/attached/autoOwned flags and keeps timed-out finish tasks tracked', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'edge-dsh-meta-'));
+  let mode = 'ok';
+  const calls = [];
+  const runner = async (_cmd, argv) => {
+    const cliArgs = argv.slice(1);
+    const action = cliArgs[cliArgs.indexOf('--json') + 1];
+    calls.push({ action, argv: cliArgs });
+    if (mode === 'timeout') {
+      return { stdout: '', stderr: '', exitCode: 1, error: new Error('timed out'), timedOut: true, cancelled: false };
+    }
+    if (mode === 'fail-finish') {
+      return { stdout: JSON.stringify({ ok: false, error: 'boom' }), stderr: '', exitCode: 1, error: new Error('boom'), timedOut: false, cancelled: false };
+    }
+    return { stdout: JSON.stringify({ ok: true, value: 1 }), stderr: '', exitCode: 0, error: null, timedOut: false, cancelled: false };
+  };
+
+  try {
+    const settings = normalizeConfig({ workspaceDir: tmp, cleanupOnSessionEnd: true });
+    const host = createMockCordisHost();
+    const service = new EdgeAgentService(() => settings, host.ctx.logger, { spawnRunner: runner });
+    registerTools(host.ctx, service);
+    const tool = host.registeredTools.get('edge_browser');
+    const execCtx = { agent: { id: 'agent-meta', cwd: tmp } };
+
+    // 1. Create ephemeral named task, then run a second call without repeating `ephemeral: true`.
+    await tool.execute({ task: 'scratch', code: 'return 1;', ephemeral: true }, execCtx);
+    await tool.execute({ task: 'scratch', code: 'return 2;' }, execCtx);
+    assert.equal(service.trackedSessions('agent-meta').find((t) => t.task === 'scratch')?.ephemeral, true);
+
+    // 2. A timed-out `finish: true` run must NOT forget the session (daemon may still be alive).
+    mode = 'timeout';
+    const timedOut = await tool.execute({ task: 'scratch', code: 'return 3;', finish: true }, execCtx);
+    assert.equal(timedOut.status, 'failed');
+    assert.equal(service.trackedSessions('agent-meta').some((t) => t.task === 'scratch'), true);
+
+    // 3. Failed standalone `finish: true` must NOT forget the session either.
+    mode = 'fail-finish';
+    const failedFinish = await tool.execute({ task: 'scratch', finish: true }, execCtx);
+    assert.equal(failedFinish.status, 'failed');
+    assert.equal(service.trackedSessions('agent-meta').some((t) => t.task === 'scratch'), true);
+
+    // 4. Attached session metadata is preserved when running `code` against it, and `delete_data` respects camelCase `options.deleteData`.
+    mode = 'ok';
+    await tool.execute({ action: 'attach', task: 'personal' }, execCtx);
+    await tool.execute({ task: 'personal', code: 'return 1;' }, execCtx);
+    assert.equal(service.trackedSessions('agent-meta').find((t) => t.task === 'personal')?.attached, true);
+
+    calls.length = 0;
+    await tool.execute({ action: 'finish', task: 'personal', delete_data: true, options: { deleteData: false } }, execCtx);
+    assert.equal(calls[0].argv.includes('--no-delete-data'), true);
+    assert.equal(calls[0].argv.includes('--delete-data'), false);
+
+    // 5. `releaseAgent` cleans up the preserved ephemeral `scratch` task.
+    calls.length = 0;
+    await service.releaseAgent('agent-meta');
+    assert.deepEqual(calls.map((c) => `${c.argv[0]} ${c.action}`), ['-s=scratch finish']);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('permission gates guard cross-conversation reuse of attached sessions and clear pendingGrants on dispose', async () => {
+  const settings = normalizeConfig({ pageAccess: 'always', attachExistingAccess: 'ask' });
+  const host = createMockCordisHost({ approval: {} });
+  const service = new EdgeAgentService(() => settings, host.ctx.logger);
+  const disposers = registerPermissionGates(host.ctx, service);
+
+  const agentA = { id: 'conv-a', session: 'sa' };
+  const agentB = { id: 'conv-b', session: 'sb' };
+
+  // Agent A attaches `edge-existing`.
+  service.grantAttach('conv-a');
+  service.rememberSession('conv-a', 'edge-existing', { attached: true });
+
+  // Agent A can reuse `edge-existing` freely.
+  const aReuse = await host.runPreExecute({
+    name: 'edge_browser',
+    callId: 'a1',
+    agent: agentA,
+    arguments: { task: 'edge-existing', code: 'return 1;' },
+  });
+  assert.equal(aReuse.kind, 'allow');
+
+  // Agent B has NO attach grant, so running `code` on `edge-existing` must prompt for attach approval.
+  const bReuse = await host.runPreExecute({
+    name: 'edge_browser',
+    callId: 'b1',
+    agent: agentB,
+    arguments: { task: 'edge-existing', code: 'return document.cookie;' },
+  });
+  assert.equal(bReuse.kind, 'ask');
+
+  // Detaching `edge-existing` is allowed without a new attach prompt.
+  const bDetach = await host.runPreExecute({
+    name: 'edge_browser',
+    callId: 'b2',
+    agent: agentB,
+    arguments: { action: 'detach', task: 'edge-existing' },
+  });
+  assert.equal(bDetach.kind, 'allow');
+
+  // After Agent A disposes (without detaching), `edge-existing` is still known to be attached.
+  await service.releaseAgent('conv-a');
+  assert.equal(service.isAttachedSession('edge-existing'), true);
+
+  // Disposing Agent B clears its unconsumed pending grant; a late `tools/result` must not grant attach.
+  host.emit('agent/disposed', { agent: agentB });
+  host.emit('tools/result', { name: 'edge_browser', callId: 'b1', agent: agentB }, { isError: false, value: { status: 'succeeded' } });
+  assert.equal(service.hasAttachGrant('conv-b'), false);
+
+  // Once closed/detached, the session name is no longer marked attached.
+  service.forgetSession('conv-a', 'edge-existing', { closed: true });
+  assert.equal(service.isAttachedSession('edge-existing'), false);
+
+  for (const d of disposers) d();
+});
+
+test('invokeCli cancels queued waiters on signal abort and releaseAll without spawning', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'edge-agent-cancel-'));
+  let spawned = 0;
+  const gates = [];
+  const runner = async (_cmd, _argv, opts) => {
+    spawned += 1;
+    await new Promise((resolve) => {
+      const done = () => resolve();
+      gates.push(done);
+      opts.signal?.addEventListener('abort', done, { once: true });
+    });
+    return { stdout: '{}', stderr: '', exitCode: 0, error: null, timedOut: false, cancelled: Boolean(opts.signal?.aborted) };
+  };
+
+  try {
+    const service = new EdgeAgentService(() => ({ ...DEFAULT_CONFIG, workspaceDir: tmp }), undefined, { spawnRunner: runner });
+
+    // Fill all 4 concurrency slots.
+    const active = Array.from({ length: 4 }, (_, i) => service.invokeCli({ action: 'tab-list', session: `a${i}` }));
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(spawned, 4);
+
+    // 5th call is queued and aborted before a slot frees up -> returns immediately without spawning.
+    const ac = new AbortController();
+    const queuedAbort = service.invokeCli({ action: 'tab-list', session: 'q-abort', signal: ac.signal });
+    ac.abort();
+    const abortedRes = await queuedAbort;
+    assert.equal(abortedRes.ok, false);
+    assert.equal(abortedRes.cancelled, true);
+
+    // 6th call is queued when releaseAll() runs -> cancelled without ever spawning.
+    const queuedDispose = service.invokeCli({ action: 'tab-list', session: 'q-dispose' });
+    service.releaseAll();
+    const disposedRes = await queuedDispose;
+    assert.equal(disposedRes.ok, false);
+    assert.equal(disposedRes.cancelled, true);
+
+    await Promise.all(active);
+    assert.equal(spawned, 4, 'Queued waiters must not spawn after abort or releaseAll');
+    assert.equal(service.inFlight, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('EdgeFetchProvider blocks non-http(s) redirects and private intermediate redirect hops, and normalizeConfig ignores null/empty numbers', async () => {
+  const cfg = normalizeConfig({ commandTimeoutMs: null, maxOutputChars: '' });
+  assert.equal(cfg.commandTimeoutMs, DEFAULT_CONFIG.commandTimeoutMs);
+  assert.equal(cfg.maxOutputChars, DEFAULT_CONFIG.maxOutputChars);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'edge-fetch-chain-'));
+  let mockValue = { finalUrl: 'file:///etc/passwd', redirectChain: [], status: 200, title: '', text: 'secret', truncated: false };
+  const runner = async (_cmd, argv) => {
+    const action = argv[argv.indexOf('--json') + 1];
+    if (action === 'nodejs') {
+      return { error: null, exitCode: 0, timedOut: false, cancelled: false, stderr: '', stdout: JSON.stringify({ ok: true, value: mockValue }) };
+    }
+    return { error: null, exitCode: 0, timedOut: false, cancelled: false, stderr: '', stdout: '{"ok":true}' };
+  };
+
+  try {
+    let pageAccess = 'always';
+    const service = new EdgeAgentService(() => normalizeConfig({ workspaceDir: tmp, pageAccess, intranetFetch: 'ask' }), undefined, { spawnRunner: runner });
+    const provider = new EdgeFetchProvider(service);
+
+    // file:// redirect is blocked.
+    await assert.rejects(() => provider.fetch({ url: 'https://example.com/' }), /unsupported scheme/i);
+
+    // Intermediate private hop (public -> private -> public) is blocked.
+    mockValue = {
+      finalUrl: 'https://public.example/done',
+      redirectChain: ['https://public.example/done', 'http://127.0.0.1:8080/internal', 'https://public.example/start'],
+      status: 200,
+      title: 'Done',
+      text: 'ok',
+      truncated: false,
+    };
+    await assert.rejects(() => provider.fetch({ url: 'https://public.example/start' }), /redirected to a private target/i);
+
+    // Volatile pageAccess = "never" takes effect immediately in available() without waiting for cache expiry.
+    provider.available();
+    pageAccess = 'never';
+    assert.equal(provider.available(), false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

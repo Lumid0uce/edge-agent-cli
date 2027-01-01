@@ -45,8 +45,12 @@ export function buildCliArgv({ action, session, args = [], options = {} }) {
   }
   argv.push('--json', action);
 
-  for (const arg of args) {
-    argv.push(String(arg));
+  // Positionals that start with '-' (e.g. `fill e3 -secret`) would be parsed as flags, so in
+  // that case they must follow a `--` terminator (and therefore come after the options).
+  const positional = args.map((arg) => String(arg));
+  const needsTerminator = positional.some((arg) => arg.startsWith('-'));
+  if (!needsTerminator) {
+    argv.push(...positional);
   }
 
   for (const [rawKey, value] of Object.entries(options || {})) {
@@ -63,6 +67,10 @@ export function buildCliArgv({ action, session, args = [], options = {} }) {
     } else {
       argv.push(`--${key}=${String(value)}`);
     }
+  }
+
+  if (needsTerminator) {
+    argv.push('--', ...positional);
   }
 
   return argv;
@@ -129,6 +137,7 @@ function defaultSpawnRunner(command, argv, { cwd, env, stdin = '', timeoutMs, si
     let settled = false;
     let timedOut = false;
     let cancelled = false;
+    let hardKill;
 
     const killChild = () => {
       try {
@@ -136,14 +145,16 @@ function defaultSpawnRunner(command, argv, { cwd, env, stdin = '', timeoutMs, si
       } catch {
         // Ignore kill race.
       }
-      const hardKill = setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // Ignore already-dead process.
-        }
-      }, 2000);
-      hardKill.unref?.();
+      if (!hardKill) {
+        hardKill = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // Ignore already-dead process.
+          }
+        }, 2000);
+        hardKill.unref?.();
+      }
     };
 
     const timer = setTimeout(() => {
@@ -166,6 +177,7 @@ function defaultSpawnRunner(command, argv, { cwd, env, stdin = '', timeoutMs, si
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (hardKill) clearTimeout(hardKill);
       signal?.removeEventListener('abort', onAbort);
       resolve(result);
     };
@@ -224,12 +236,15 @@ export class EdgeAgentService {
     /** @type {Map<string, Promise<void>>} */
     this.taskQueues = new Map();
     this.inFlight = 0;
-    /** @type {Array<() => void>} */
+    /** @type {Array<{ grant: () => boolean, cancel: () => void }>} */
     this.waiters = [];
     this.fetchQueue = Promise.resolve();
+    this.disposed = false;
 
     /** @type {Map<string, Map<string, { attached: boolean, ephemeral: boolean, autoOwned: boolean }>>} */
     this.sessionRegistry = new Map();
+    /** @type {Set<string>} */
+    this.attachedSessions = new Set();
     /** @type {Map<string, string>} */
     this.defaultTaskNames = new Map();
     /** @type {Set<string>} */
@@ -299,18 +314,36 @@ export class EdgeAgentService {
       this.sessionRegistry.set(agentId, sessions);
     }
     const prev = sessions.get(sessionName);
-    sessions.set(sessionName, {
-      attached: meta.attached ?? prev?.attached ?? false,
+    const next = {
+      attached: meta.attached ?? prev?.attached ?? this.attachedSessions.has(sessionName),
       ephemeral: meta.ephemeral ?? prev?.ephemeral ?? false,
       autoOwned: meta.autoOwned ?? prev?.autoOwned ?? false,
-    });
+    };
+    sessions.set(sessionName, next);
+    if (meta.attached === true) {
+      this.attachedSessions.add(sessionName);
+    } else if (meta.attached === false) {
+      this.attachedSessions.delete(sessionName);
+    }
   }
 
-  forgetSession(agentId, sessionName) {
+  forgetSession(agentId, sessionName, { closed = false } = {}) {
     this.sessionRegistry.get(agentId)?.delete(sessionName);
     if (this.defaultTaskNames.get(agentId) === sessionName) {
       this.defaultTaskNames.delete(agentId);
     }
+    if (closed && sessionName) {
+      this.attachedSessions.delete(sessionName);
+    }
+  }
+
+  isAttachedSession(sessionName) {
+    if (!sessionName) return false;
+    if (this.attachedSessions.has(sessionName)) return true;
+    for (const sessions of this.sessionRegistry.values()) {
+      if (sessions.get(sessionName)?.attached) return true;
+    }
+    return false;
   }
 
   trackedSessions(agentId) {
@@ -353,25 +386,68 @@ export class EdgeAgentService {
     origins.add(origin);
   }
 
-  async acquireSlot() {
+  async acquireSlot(signal) {
+    if (this.disposed || signal?.aborted) return null;
     if (this.inFlight >= MAX_CONCURRENT_CALLS) {
-      await new Promise((resolve) => this.waiters.push(resolve));
+      // The releasing call hands its slot straight to us (inFlight is not decremented),
+      // so a newly arriving call cannot slip in between and exceed the limit.
+      const acquired = await new Promise((resolve) => {
+        let settled = false;
+        const entry = {
+          grant: () => {
+            if (settled) return false;
+            settled = true;
+            signal?.removeEventListener('abort', onAbort);
+            resolve(true);
+            return true;
+          },
+          cancel: () => {
+            if (settled) return;
+            settled = true;
+            signal?.removeEventListener('abort', onAbort);
+            resolve(false);
+          },
+        };
+        const onAbort = () => {
+          const idx = this.waiters.indexOf(entry);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          entry.cancel();
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        this.waiters.push(entry);
+      });
+      if (!acquired) return null;
+    } else {
+      this.inFlight += 1;
     }
-    this.inFlight += 1;
     let released = false;
-    return () => {
+    const release = () => {
       if (released) return;
       released = true;
+      while (this.waiters.length > 0) {
+        const next = this.waiters.shift();
+        if (next.grant()) return;
+      }
       this.inFlight -= 1;
-      this.waiters.shift()?.();
     };
+    if (this.disposed || signal?.aborted) {
+      release();
+      return null;
+    }
+    return release;
   }
 
   async withTaskLock(taskKey, fn) {
     const key = taskKey || '__global__';
     const prev = this.taskQueues.get(key) ?? Promise.resolve();
     const run = prev.then(fn, fn);
-    this.taskQueues.set(key, run.then(() => undefined, () => undefined));
+    const tail = run.then(() => undefined, () => undefined);
+    this.taskQueues.set(key, tail);
+    tail.finally(() => {
+      if (this.taskQueues.get(key) === tail) {
+        this.taskQueues.delete(key);
+      }
+    });
     return await run;
   }
 
@@ -407,38 +483,55 @@ export class EdgeAgentService {
    * piped stdin support, strict timeout, and AbortSignal cancellation.
    */
   async invokeCli({ action, session, args = [], options = {}, stdin = '', cwd, timeoutMs, signal }) {
+    if (this.disposed) {
+      return { ok: false, exitCode: 1, error: 'Edge Agent service has been disposed.', cancelled: true };
+    }
+    if (signal?.aborted) {
+      return { ok: false, exitCode: 1, error: 'Operation cancelled by caller.', cancelled: true };
+    }
     const taskKey = session || action;
     return await this.withTaskLock(taskKey, async () => {
-      const release = await this.acquireSlot();
-      const settings = this.currentSettings();
-      const workspaceDir = this.workspaceDir();
-      const effectiveTimeout = Math.min(300_000, Math.max(5_000, Number(timeoutMs) || settings.commandTimeoutMs));
-      const effectiveOptions = { ...(options || {}) };
-
-      if (action === 'open' || action === 'ensure' || action === 'nodejs') {
-        if (effectiveOptions.headed === undefined) effectiveOptions.headed = settings.headed;
-        if (effectiveOptions.persistent === undefined) effectiveOptions.persistent = settings.persistent;
+      const release = await this.acquireSlot(signal);
+      if (!release) {
+        return {
+          ok: false,
+          exitCode: 1,
+          error: this.disposed ? 'Edge Agent service has been disposed.' : 'Operation cancelled by caller.',
+          cancelled: true,
+        };
       }
-
-      const argv = buildCliArgv({ action, session, args, options: effectiveOptions });
-      const nodeInfo = resolveNodeExecutable(process.env);
-      const childEnv = buildNodeSpawnEnv(process.env, nodeInfo);
-      childEnv.EDGE_AGENT_HOME = workspaceDir;
-
-      const controller = new AbortController();
-      this.activeControllers.add(controller);
-
-      const onCallerAbort = () => controller.abort(signal?.reason || new Error('Cancelled by user'));
-      if (signal) {
-        if (signal.aborted) {
-          this.activeControllers.delete(controller);
-          release();
-          return { ok: false, exitCode: 1, error: 'Operation cancelled by caller.', cancelled: true };
-        }
-        signal.addEventListener('abort', onCallerAbort, { once: true });
-      }
-
+      let controller;
+      let onCallerAbort;
       try {
+        const settings = this.currentSettings();
+        const workspaceDir = this.workspaceDir();
+        const effectiveTimeout = Math.min(300_000, Math.max(5_000, Number(timeoutMs) || settings.commandTimeoutMs));
+        const effectiveOptions = { ...(options || {}) };
+
+        if (action === 'open' || action === 'ensure' || action === 'nodejs') {
+          if (effectiveOptions.headed === undefined) effectiveOptions.headed = settings.headed;
+          if (effectiveOptions.persistent === undefined) effectiveOptions.persistent = settings.persistent;
+        }
+
+        const argv = buildCliArgv({ action, session, args, options: effectiveOptions });
+        const nodeInfo = resolveNodeExecutable(process.env);
+        const childEnv = buildNodeSpawnEnv(process.env, nodeInfo);
+        childEnv.EDGE_AGENT_HOME = workspaceDir;
+
+        if (this.disposed || signal?.aborted) {
+          return {
+            ok: false,
+            exitCode: 1,
+            error: this.disposed ? 'Edge Agent service has been disposed.' : 'Operation cancelled by caller.',
+            cancelled: true,
+          };
+        }
+        controller = new AbortController();
+        this.activeControllers.add(controller);
+
+        onCallerAbort = () => controller.abort(signal?.reason || new Error('Cancelled by user'));
+        signal?.addEventListener('abort', onCallerAbort, { once: true });
+
         const execResult = await this.spawnRunner(nodeInfo.command, [this.cliPath, ...argv], {
           cwd: cwd && fs.existsSync(cwd) ? cwd : workspaceDir,
           env: childEnv,
@@ -484,8 +577,8 @@ export class EdgeAgentService {
         }
         return { ok: true, exitCode: 0, data: parsed };
       } finally {
-        if (signal) signal.removeEventListener('abort', onCallerAbort);
-        this.activeControllers.delete(controller);
+        if (signal && onCallerAbort) signal.removeEventListener('abort', onCallerAbort);
+        if (controller) this.activeControllers.delete(controller);
         release();
       }
     });
@@ -545,7 +638,8 @@ export class EdgeAgentService {
     await Promise.all(targets.map(async ([sessionName]) => {
       try {
         // `finish` automatically detaches attached personal Edge sessions and closes headless owned tasks.
-        await this.invokeCli({ action: 'finish', session: sessionName, timeoutMs: 15_000 });
+        const res = await this.invokeCli({ action: 'finish', session: sessionName, timeoutMs: 15_000 });
+        if (res.ok) this.attachedSessions.delete(sessionName);
       } catch (error) {
         this.logger?.warn?.(`edge-agent: cleanup finish failed for task "${sessionName}": ${error?.message ?? error}`);
       }
@@ -553,6 +647,10 @@ export class EdgeAgentService {
   }
 
   releaseAll() {
+    this.disposed = true;
+    for (const waiter of this.waiters.splice(0)) {
+      waiter.cancel();
+    }
     for (const controller of this.activeControllers) {
       try {
         controller.abort(new Error('edge-agent plugin disposed'));
@@ -566,5 +664,6 @@ export class EdgeAgentService {
     this.intranetGrants.clear();
     this.defaultTaskNames.clear();
     this.sessionRegistry.clear();
+    this.attachedSessions.clear();
   }
 }

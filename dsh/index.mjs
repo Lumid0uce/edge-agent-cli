@@ -1,4 +1,5 @@
 import { Config, SETTINGS_SCHEMA, normalizeConfig } from './config.mjs';
+import { registerOptionalService } from './host-deps.mjs';
 import { registerPermissionGates } from './permissions.mjs';
 import { EdgeAgentService } from './service.mjs';
 import { registerBundledSkill } from './skill-provider.mjs';
@@ -16,8 +17,7 @@ const PROMPT_SECTION_TEXT = [
 ].join(' ');
 
 function registerSystemPrompt(ctx) {
-  const attach = (systemPrompt) => {
-    if (!systemPrompt) return;
+  return registerOptionalService(ctx, 'systemPrompt', (systemPrompt) => {
     if (typeof systemPrompt.section === 'function') {
       return systemPrompt.section({
         name: 'edge-agent',
@@ -32,17 +32,8 @@ function registerSystemPrompt(ctx) {
         text: () => PROMPT_SECTION_TEXT,
       });
     }
-  };
-
-  if (typeof ctx.inject === 'function') {
-    ctx.inject(['systemPrompt'], (promptCtx) => {
-      attach(promptCtx.systemPrompt);
-    });
     return null;
-  }
-
-  const systemPrompt = typeof ctx.get === 'function' ? ctx.get('systemPrompt') : ctx.systemPrompt;
-  return attach(systemPrompt) || null;
+  });
 }
 
 export function apply(ctx, config = {}) {
@@ -88,7 +79,10 @@ export function apply(ctx, config = {}) {
     disposers.push(webFetchDisposer);
   }
 
-  registerBundledSkill(ctx);
+  const skillDisposer = registerBundledSkill(ctx);
+  if (typeof skillDisposer === 'function') {
+    disposers.push(skillDisposer);
+  }
 
   if (typeof ctx.on === 'function') {
     const offDispose = ctx.on('agent/disposed', ({ agent } = {}) => {

@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import { registerOptionalService } from './host-deps.mjs';
 
 export const SKILL_NAME = 'edge-agent';
 export const BUNDLED_SKILL_RANK = 600;
@@ -82,8 +83,7 @@ export const skillProvider = {
  * 0.2/0.3+ and legacy `register` fallback).
  */
 export function registerBundledSkill(ctx) {
-  const attach = (skills) => {
-    if (!skills) return;
+  return registerOptionalService(ctx, 'skills', (skills, { isDisposed, addDisposer }) => {
     if (typeof skills.registerProvider === 'function') {
       return skills.registerProvider(() => skillProvider);
     }
@@ -91,26 +91,19 @@ export function registerBundledSkill(ctx) {
       // Legacy fallback: load asynchronously and register static skill content.
       loadSkillDocument()
         .then(({ candidate, content }) => {
-          skills.register({
+          if (isDisposed()) return;
+          const dispose = skills.register({
             name: candidate.name,
             description: candidate.description,
             source: SKILL_PROVIDER_NAME,
             content,
           });
+          addDisposer(dispose);
         })
         .catch((error) => {
           ctx.logger?.warn?.(`edge-agent: failed to register legacy skill: ${error?.message ?? error}`);
         });
     }
-  };
-
-  if (typeof ctx.inject === 'function') {
-    ctx.inject(['skills'], (skillCtx) => {
-      attach(skillCtx.skills);
-    });
-    return;
-  }
-
-  const skills = typeof ctx.get === 'function' ? ctx.get('skills') : ctx.skills;
-  attach(skills);
+    return null;
+  });
 }

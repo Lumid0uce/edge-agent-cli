@@ -279,8 +279,19 @@ export function registerTools(ctx, service) {
           signal: exec?.signal,
         });
 
+        const codeSessionMeta = {
+          ...(autoOwned ? { autoOwned: true } : {}),
+          ...(args.ephemeral !== undefined ? { ephemeral: Boolean(args.ephemeral) } : {}),
+        };
+
         if (!outcome.ok) {
-          if (args.finish === true) service.forgetSession(agentId, task);
+          if (args.finish === true && outcome.data?.finished === true) {
+            service.forgetSession(agentId, task, { closed: true });
+          } else {
+            // A failed/timed-out/cancelled run (even with finish: true if finish did not complete)
+            // may leave the daemon alive; keep tracking it so conversation cleanup can finish it.
+            service.rememberSession(agentId, task, codeSessionMeta);
+          }
           return pruneUndefined({
             status: 'failed',
             mode: 'nodejs',
@@ -292,17 +303,13 @@ export function registerTools(ctx, service) {
           });
         }
 
-        if (args.finish === true) {
-          service.forgetSession(agentId, task);
+        const data = outcome.data && typeof outcome.data === 'object' ? outcome.data : {};
+        if (args.finish === true && data.finished !== false) {
+          service.forgetSession(agentId, task, { closed: true });
         } else {
-          service.rememberSession(agentId, task, {
-            attached: false,
-            autoOwned,
-            ephemeral: args.ephemeral === true,
-          });
+          service.rememberSession(agentId, task, codeSessionMeta);
         }
 
-        const data = outcome.data && typeof outcome.data === 'object' ? outcome.data : {};
         let screenshotRecords;
         if (args.attach_screenshot !== false && Array.isArray(data.screenshots) && data.screenshots.length > 0) {
           const artifactsRoot = service.taskArtifactsDir(task);
@@ -334,7 +341,7 @@ export function registerTools(ctx, service) {
           timeoutMs: args.timeout_ms,
           signal: exec?.signal,
         });
-        service.forgetSession(agentId, target);
+        if (outcome.ok) service.forgetSession(agentId, target, { closed: true });
         return pruneUndefined({
           status: outcome.ok ? 'succeeded' : 'failed',
           action: 'finish',
@@ -373,8 +380,11 @@ export function registerTools(ctx, service) {
         ? { ...args.options }
         : {};
 
-      if (args.headed !== undefined && (rawAction === 'open' || rawAction === 'ensure')) {
+      if (args.headed !== undefined && (rawAction === 'open' || rawAction === 'ensure' || rawAction === 'nodejs')) {
         options.headed = Boolean(args.headed);
+      }
+      if (rawAction === 'finish' && args.delete_data === true && options['delete-data'] === undefined && options.deleteData === undefined) {
+        options['delete-data'] = true;
       }
       if (hasCode && rawAction === 'eval' && positional.length === 0) {
         positional.unshift(args.code);
@@ -402,7 +412,19 @@ export function registerTools(ctx, service) {
         signal: exec?.signal,
       });
 
+      const actionEphemeral = args.ephemeral !== undefined ? { ephemeral: Boolean(args.ephemeral) } : {};
+
       if (!outcome.ok) {
+        if (rawAction === 'nodejs') {
+          if (options.finish === true && outcome.data?.finished === true) {
+            service.forgetSession(agentId, session, { closed: true });
+          } else {
+            service.rememberSession(agentId, session, {
+              ...(autoOwned ? { autoOwned: true } : {}),
+              ...actionEphemeral,
+            });
+          }
+        }
         return pruneUndefined({
           status: 'failed',
           action: rawAction,
@@ -414,14 +436,21 @@ export function registerTools(ctx, service) {
         });
       }
 
-      if (rawAction === 'open' || rawAction === 'ensure' || rawAction === 'attach') {
-        service.rememberSession(agentId, session, {
-          attached: rawAction === 'attach',
-          ephemeral: args.ephemeral === true,
-          autoOwned,
-        });
+      if (rawAction === 'attach') {
+        service.rememberSession(agentId, session, { attached: true, ...actionEphemeral });
+      } else if (rawAction === 'open') {
+        service.rememberSession(agentId, session, { attached: false, ...actionEphemeral });
+      } else if (rawAction === 'ensure' || rawAction === 'nodejs') {
+        if (rawAction === 'nodejs' && options.finish === true) {
+          service.forgetSession(agentId, session, { closed: true });
+        } else {
+          service.rememberSession(agentId, session, {
+            ...(autoOwned ? { autoOwned: true } : {}),
+            ...actionEphemeral,
+          });
+        }
       } else if (rawAction === 'close' || rawAction === 'detach' || rawAction === 'finish' || rawAction === 'delete-data') {
-        service.forgetSession(agentId, session);
+        service.forgetSession(agentId, session, { closed: true });
       }
 
       let finishOutcome = {};
@@ -433,7 +462,7 @@ export function registerTools(ctx, service) {
           cwd: callerCwd,
           timeoutMs: 15_000,
         });
-        if (fin.ok) service.forgetSession(agentId, session);
+        if (fin.ok) service.forgetSession(agentId, session, { closed: true });
         finishOutcome = fin.ok ? { finished: true } : { finishError: fin.error };
       }
 

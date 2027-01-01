@@ -1,5 +1,6 @@
 const GATED_TOOL = 'edge_browser';
 const READONLY_META_ACTIONS = new Set(['list', 'doctor', 'diagnose']);
+const MAX_PENDING_GRANTS = 256;
 
 function resolveAsk(ctx, exec, askReason, settingsKey) {
   const presets = typeof ctx.get === 'function' ? ctx.get('permissionPresets') : undefined;
@@ -40,6 +41,14 @@ export function registerPermissionGates(ctx, service) {
   const pendingGrants = new Map();
   const disposers = [];
 
+  const recordPendingGrant = (agentId, callId, grant) => {
+    if (pendingGrants.size >= MAX_PENDING_GRANTS) {
+      const oldest = pendingGrants.keys().next().value;
+      if (oldest !== undefined) pendingGrants.delete(oldest);
+    }
+    pendingGrants.set(grantKey(agentId, callId), { ...grant, agentId });
+  };
+
   const offPre = ctx.on('tools/pre-execute', async function (exec, next) {
     if (exec?.name !== GATED_TOOL) return next();
 
@@ -48,6 +57,9 @@ export function registerPermissionGates(ctx, service) {
     const action = typeof args.action === 'string' ? args.action.trim() : '';
     const isListOnly = args.list_tasks === true || READONLY_META_ACTIONS.has(action);
     const agentId = exec.agent !== undefined ? String(exec.agent.id) : undefined;
+    const requestedSession = (typeof args.task === 'string' && args.task.trim() !== '')
+      ? args.task.trim()
+      : (typeof args.session === 'string' && args.session.trim() !== '' ? args.session.trim() : undefined);
 
     if (settings.pageAccess === 'never') {
       return {
@@ -56,8 +68,16 @@ export function registerPermissionGates(ctx, service) {
       };
     }
 
-    // Attaching to the user's existing Edge browser exposes real logged-in tabs/cookies.
-    if (action === 'attach') {
+    // Attaching to (or reusing an already-attached) personal Edge browser exposes real logged-in tabs/cookies.
+    const hasCode = typeof args.code === 'string' && args.code.trim() !== '';
+    const isCleanupOnly = action === 'detach' || action === 'finish' || (!action && !hasCode && args.finish === true);
+    const targetSession = requestedSession || (action && action !== 'nodejs' && action !== 'attach' ? settings.defaultSession : undefined);
+    const targetsAttachedSession =
+      !isListOnly &&
+      !isCleanupOnly &&
+      (action === 'attach' || (Boolean(targetSession) && service.isAttachedSession(targetSession)));
+
+    if (targetsAttachedSession) {
       if (settings.attachExistingAccess === 'never') {
         return {
           kind: 'deny',
@@ -77,7 +97,7 @@ export function registerPermissionGates(ctx, service) {
         );
         if (outcome !== 'bypass') {
           if (outcome.kind === 'ask' && agentId !== undefined) {
-            pendingGrants.set(grantKey(agentId, exec.callId), { attach: true, pageAccess: true });
+            recordPendingGrant(agentId, exec.callId, { attach: true, pageAccess: true });
           }
           return outcome;
         }
@@ -99,7 +119,7 @@ export function registerPermissionGates(ctx, service) {
         );
         if (outcome !== 'bypass') {
           if (outcome.kind === 'ask' && agentId !== undefined) {
-            pendingGrants.set(grantKey(agentId, exec.callId), { pageAccess: true });
+            recordPendingGrant(agentId, exec.callId, { pageAccess: true });
           }
           return outcome;
         }
@@ -122,7 +142,17 @@ export function registerPermissionGates(ctx, service) {
     if (pending.attach) service.grantAttach(agentId);
   });
 
+  const offDispose = ctx.on('agent/disposed', ({ agent } = {}) => {
+    if (agent?.id === undefined) return;
+    const disposedId = String(agent.id);
+    for (const [key, entry] of pendingGrants) {
+      if (entry.agentId === disposedId) pendingGrants.delete(key);
+    }
+  });
+
   if (typeof offPre === 'function') disposers.push(offPre);
   if (typeof offResult === 'function') disposers.push(offResult);
+  if (typeof offDispose === 'function') disposers.push(offDispose);
+  disposers.push(() => pendingGrants.clear());
   return disposers;
 }

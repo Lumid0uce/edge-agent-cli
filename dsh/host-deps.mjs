@@ -143,3 +143,98 @@ export function fallbackDefineTool(definition) {
     },
   };
 }
+
+/**
+ * Register against an optional DSH service (via `ctx.inject` when available,
+ * or direct lookup fallback) and return an idempotent teardown function that
+ * cleans up both the injected child scope and any registration disposers.
+ *
+ * @param {Record<string, any>} ctx
+ * @param {string} serviceName
+ * @param {(service: any, helpers: { isDisposed: () => boolean, addDisposer: (fn: unknown) => void }) => unknown} attach
+ */
+export function registerOptionalService(ctx, serviceName, attach) {
+  const disposers = [];
+  let disposed = false;
+
+  const addDisposer = (fn) => {
+    if (typeof fn !== 'function') return;
+    if (disposed) {
+      try {
+        fn();
+      } catch {
+        // Ignore teardown errors.
+      }
+    } else {
+      disposers.push(fn);
+    }
+  };
+
+  if (typeof ctx.inject === 'function') {
+    const fork = ctx.inject([serviceName], (subCtx) => {
+      if (disposed) return;
+      const svc = subCtx?.[serviceName];
+      if (!svc) return;
+
+      let subDisposed = false;
+      const subDisposers = [];
+      const isSubDisposed = () => disposed || subDisposed;
+      const hasSubEffect = typeof subCtx?.effect === 'function';
+
+      const addSubDisposer = (fn) => {
+        if (typeof fn !== 'function') return;
+        if (isSubDisposed()) {
+          try {
+            fn();
+          } catch {
+            // Ignore teardown errors.
+          }
+        } else if (hasSubEffect) {
+          subDisposers.push(fn);
+        } else {
+          disposers.push(fn);
+        }
+      };
+
+      const dispose = attach(svc, { isDisposed: isSubDisposed, addDisposer: addSubDisposer });
+      addSubDisposer(dispose);
+
+      if (hasSubEffect) {
+        subCtx.effect(() => () => {
+          subDisposed = true;
+          for (const fn of subDisposers.splice(0)) {
+            try {
+              fn();
+            } catch {
+              // Ignore teardown errors.
+            }
+          }
+        });
+      }
+    });
+
+    if (typeof fork?.dispose === 'function') {
+      disposers.push(() => fork.dispose());
+    } else if (typeof fork === 'function') {
+      disposers.push(fork);
+    }
+  } else {
+    const svc = typeof ctx.get === 'function' ? ctx.get(serviceName) : ctx[serviceName];
+    if (svc) {
+      const dispose = attach(svc, { isDisposed: () => disposed, addDisposer });
+      addDisposer(dispose);
+    }
+  }
+
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    for (const fn of disposers.splice(0)) {
+      try {
+        fn();
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+  };
+}

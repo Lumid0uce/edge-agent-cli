@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import { tryImportHostDependency } from './host-deps.mjs';
+import { registerOptionalService, tryImportHostDependency } from './host-deps.mjs';
 import { FETCH_TASK_NAME } from './service.mjs';
 
 const require = createRequire(import.meta.url);
@@ -46,8 +46,13 @@ try {
     text = text.slice(0, ${MAX_TEXT_CHARS});
     truncated = true;
   }
+  const redirectChain = [];
+  for (let req = resp ? resp.request() : null; req; req = req.redirectedFrom()) {
+    redirectChain.push(req.url());
+  }
   return {
     finalUrl: p.url(),
+    redirectChain,
     status: resp ? resp.status() : 0,
     title: data.title,
     text,
@@ -74,12 +79,13 @@ export class EdgeFetchProvider {
   }
 
   available() {
+    const settings = this.service.currentSettings();
+    if (settings.pageAccess === 'never') return false;
     const now = Date.now();
     if (this.availabilityCache && now - this.availabilityCache.at < 5000) {
       return this.availabilityCache.value;
     }
-    const settings = this.service.currentSettings();
-    const ok = settings.pageAccess !== 'never' && detectEdgeInstallations().length > 0;
+    const ok = detectEdgeInstallations().length > 0;
     this.availabilityCache = { at: now, value: ok };
     return ok;
   }
@@ -127,15 +133,34 @@ export class EdgeFetchProvider {
 
     const value = outcome.data?.value && typeof outcome.data.value === 'object' ? outcome.data.value : {};
     const finalUrl = typeof value.finalUrl === 'string' && value.finalUrl !== '' ? value.finalUrl : url.href;
+    const redirectChain = Array.isArray(value.redirectChain) ? value.redirectChain.filter((u) => typeof u === 'string') : [];
+    const inspectedUrls = [finalUrl, ...redirectChain];
 
-    // Redirect containment: block public URL -> private/loopback target redirects.
-    if (!initialPrivate) {
-      const finalPrivate = privateTargetReason(finalUrl);
-      if (finalPrivate) {
+    // Redirect containment: reject non-http(s) redirects and public -> private/loopback hops.
+    for (const candidateUrl of inspectedUrls) {
+      let candidateParsed;
+      try {
+        candidateParsed = new URL(candidateUrl);
+      } catch {
         throw makeWebError(
-          `Fetch of ${url.href} redirected to a private target (${finalPrivate}); refusing to return its content.`,
+          `Fetch of ${url.href} redirected to an invalid URL (${candidateUrl}); refusing to return its content.`,
           'FETCH_BLOCKED_REDIRECT',
         );
+      }
+      if (candidateParsed.protocol !== 'http:' && candidateParsed.protocol !== 'https:') {
+        throw makeWebError(
+          `Fetch of ${url.href} redirected to unsupported scheme "${candidateParsed.protocol}"; refusing to return its content.`,
+          'FETCH_BLOCKED_REDIRECT',
+        );
+      }
+      if (!initialPrivate) {
+        const hopPrivate = privateTargetReason(candidateUrl);
+        if (hopPrivate) {
+          throw makeWebError(
+            `Fetch of ${url.href} redirected to a private target (${hopPrivate}); refusing to return its content.`,
+            'FETCH_BLOCKED_REDIRECT',
+          );
+        }
       }
     }
 
@@ -158,23 +183,13 @@ export class EdgeFetchProvider {
  * with `dsh-tabbit` or built-in `http`.
  */
 export function registerWebFetchProvider(ctx, service) {
-  const attach = (web) => {
-    if (!web || typeof web.registerFetchProvider !== 'function') return null;
+  return registerOptionalService(ctx, 'web', (web) => {
+    if (typeof web.registerFetchProvider !== 'function') return null;
     try {
       return web.registerFetchProvider(new EdgeFetchProvider(service)) || null;
     } catch (error) {
       ctx.logger?.warn?.(`edge-agent: failed to register edge-browser web_fetch provider: ${error?.message ?? error}`);
       return null;
     }
-  };
-
-  if (typeof ctx.inject === 'function') {
-    ctx.inject(['web'], (webCtx) => {
-      attach(webCtx.web);
-    });
-    return null;
-  }
-
-  const web = typeof ctx.get === 'function' ? ctx.get('web') : ctx.web;
-  return attach(web);
+  });
 }

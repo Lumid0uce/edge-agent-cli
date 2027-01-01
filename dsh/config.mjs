@@ -59,6 +59,9 @@ function unwrapVolatile(value) {
 }
 
 function clampInt(value, min, max, fallback) {
+  if (value === undefined || value === null || value === '' || typeof value === 'boolean') {
+    return fallback;
+  }
   const num = Number(value);
   if (!Number.isFinite(num)) return fallback;
   return Math.min(max, Math.max(min, Math.round(num)));

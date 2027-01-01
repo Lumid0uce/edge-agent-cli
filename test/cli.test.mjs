@@ -19,6 +19,8 @@ const {
   resolveArgsFilePaths,
   inferJsonFlag,
   shouldPreserveCwd,
+  findCommandToken,
+  extractEdgeBooleanFlags,
   ATTACH_DEFAULT_SESSION,
   DEFAULT_SESSION,
 } = require('../lib/cli-helpers.cjs');
@@ -251,5 +253,95 @@ test('CLI smoke: --version, --help, diagnose, idempotent finish, and -s doctor f
     assert.equal(finJson.status, 'not-open');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
+test('net helper blocks URL-normalized IPv6 forms of private IPv4 (mapped, compatible, NAT64, 6to4)', () => {
+  for (const url of [
+    'http://[::ffff:127.0.0.1]/',
+    'http://[::ffff:10.0.0.1]/',
+    'http://[::ffff:0:127.0.0.1]/',
+    'http://[::127.0.0.1]/',
+    'http://[64:ff9b::7f00:1]/',
+    'http://[64:ff9b:1::1]/',
+    'http://[2002:7f00:1::]/',
+  ]) {
+    assert.ok(privateTargetReason(url), `${url} should be treated as private`);
+  }
+  assert.equal(ipIsPrivate('0:0:0:0:0:0:0:1'), true);
+  assert.equal(ipIsPrivate('0:0:0:0:0:0:0:0'), true);
+  assert.equal(privateTargetReason('http://[::ffff:8.8.8.8]/'), undefined);
+  assert.equal(privateTargetReason('http://[2606:4700::1111]/'), undefined);
+});
+
+test('findCommandToken and extractEdgeBooleanFlags handle flag ordering, =false, and -- terminator', async () => {
+  assert.equal(findCommandToken(['--profile', 'mydir', 'doctor']), 'doctor');
+  assert.equal(findCommandToken(['--config', 'doctor', 'open']), 'open');
+  assert.equal(findCommandToken(['-s', 'doctor', '--version']), undefined);
+
+  assert.deepEqual(extractEdgeBooleanFlags(['--finish', 'nodejs', 'return 1']), {
+    argv: ['nodejs', 'return 1'],
+    flags: { finish: true },
+  });
+  assert.deepEqual(extractEdgeBooleanFlags(['finish', '--delete-data=false']), {
+    argv: ['finish'],
+    flags: { 'delete-data': false },
+  });
+  assert.deepEqual(extractEdgeBooleanFlags(['nodejs', '--finish=true', '--no-delete-data']), {
+    argv: ['nodejs'],
+    flags: { finish: true, 'delete-data': false },
+  });
+  assert.deepEqual(extractEdgeBooleanFlags(['eval', '--', '--finish', '--delete-data']), {
+    argv: ['eval', '--', '--finish', '--delete-data'],
+    flags: {},
+  });
+  assert.throws(() => extractEdgeBooleanFlags(['finish', '--delete-data=maybe']), /Invalid boolean value/);
+
+  // Repeated -s flags normalize to the last value instead of falling back to default.
+  const multiSession = { _: ['open'], session: ['first', 'second'] };
+  applyEdgeDefaults(multiSession, {});
+  assert.equal(multiSession.session, 'second');
+
+  // CLI smoke: --profile X diagnose routes to diagnose, and finish rejects unknown flags.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'edge-cli-flags-'));
+  const env = { ...process.env, EDGE_AGENT_HOME: tmp };
+  try {
+    const diag = await execFileAsync(process.execPath, [CLI_PATH, '--profile', 'p1', 'diagnose'], {
+      env,
+      encoding: 'utf8',
+    });
+    assert.equal(JSON.parse(diag.stdout).workspace.dir, tmp);
+
+    await assert.rejects(
+      execFileAsync(process.execPath, [CLI_PATH, 'finish', '--delete_data'], { env, encoding: 'utf8' }),
+      (err) => {
+        assert.equal(err.code, 1);
+        assert.match(JSON.parse(err.stdout).error, /Unknown option.*--delete_data/);
+        return true;
+      },
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('runDoctor does not hold mutated process.cwd across async inspection calls', async () => {
+  const { runDoctor } = require('../lib/doctor.cjs');
+  const tmp1 = fs.mkdtempSync(path.join(os.tmpdir(), 'edge-doc-cwd-1-'));
+  const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), 'edge-doc-cwd-2-'));
+  const originalCwd = process.cwd();
+  try {
+    const [r1, r2] = await Promise.all([
+      runDoctor({ packageRoot: ROOT, workspaceDir: tmp1 }),
+      runDoctor({ packageRoot: ROOT, workspaceDir: tmp2 }),
+    ]);
+    assert.equal(r1.workspace.dir, tmp1);
+    assert.equal(r2.workspace.dir, tmp2);
+    assert.equal(process.cwd(), originalCwd, 'Host process.cwd() must remain intact after concurrent runDoctor calls');
+  } finally {
+    process.chdir(originalCwd);
+    fs.rmSync(tmp1, { recursive: true, force: true });
+    fs.rmSync(tmp2, { recursive: true, force: true });
   }
 });
